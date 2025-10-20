@@ -1,0 +1,359 @@
+---
+title: "tet"
+output: html_document
+date: "2025-08-11"
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(haven)
+library(lubridate)
+library(tidyr)
+library(grid)
+```
+
+```{r load data}
+# Read in data
+
+  cand_thor <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/cand_thor.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  tx_hr <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/tx_hr.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  stathist_thor <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/stathist_thor.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  stat_just_hr1a <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/statjust_hr1a.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  stat_just_hr1b <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2506/statjust_hr1b.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr <- read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHR.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr_data_link <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHRDataLink.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr_stat1 <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHRStat1.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr_stat2 <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHRStat2.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr_stat3 <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHRStat3.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  just_form_hr_stat4 <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/JustFormHRStat4.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  risk_strat_data_hr <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/RiskStratDataHR.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  status_just_episode <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/StatusJustEpisode.sas7bdat") %>%
+    zap_formats() %>% zap_labels()
+  
+  thor_support_device <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/ThorSupportDevice.sas7bdat") %>% 
+    zap_formats() %>% zap_labels()
+  
+  column_descriptions <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/ColumnDescriptions.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+  table_descriptions <- 
+    read_sas("C:/Users/mwhite10/Downloads/pubsaf2403/TableDescriptions.sas7bdat") %>%  
+    zap_formats() %>% zap_labels()
+  
+
+```
+
+
+```{r}
+
+risk_strat_data_hr <- risk_strat_data_hr %>% 
+  mutate(ChangeDt = floor_date(ChangeDate, unit = "day")) %>%
+  select(-ChangeDate) %>% 
+  full_join(just_form_hr_data_link %>%
+              select(-ChangeDate, -InitialFormJustId), by = "WlregAuditId") %>% 
+  mutate(PX_ID = px_id) %>% 
+  select(-px_id) %>%
+  
+  # removes entries that have valid WlregAuditId but missing JustId
+  filter(!is.na(JustId)) %>%
+  
+  # there are instances in which two just. forms were submitted on the same day for a
+  # single PX_ID. The time step in this process is one day, so these are removed
+  group_by(PX_ID, ChangeDt) %>% slice_max(JustId) %>% 
+  ungroup() %>% 
+  
+  select(-RiskStratId, -WlregAuditId, -ChangeUserId, -ChangeRequestorId,
+         -HemoDataObtained, -HemoDataObtainedOther, -HemoPcwpOrLvedp) %>% 
+  select(-(ends_with("St"))) %>% 
+  select(-(starts_with("CandHist"))) %>%
+  select(-(starts_with("SenData"))) %>%
+  # select(-(starts_with("CurrTher"))) %>%
+  # select(-(ends_with("Type"))) %>%
+  select(-(ends_with("Perf"))) %>%
+  relocate(ChangeDt:PX_ID)
+
+# right_join to filter out erroneous forms, as above
+just_form_hr_data_link <- just_form_hr_data_link %>%
+  select(-ChangeDate) %>% 
+  right_join(risk_strat_data_hr %>% 
+              select(ChangeDt, JustId, PX_ID), by = "JustId")
+
+# right_join to filter out erroneous forms, as above
+just_form_hr <- just_form_hr %>% 
+  select(JustId, RequestedCandStatCd, RequestedCandStat_descrip,
+         ExtensionNumber, Exception, ThorSupportDevicePrimary,
+         ThorSupportDeviceSecondary, descrip, AdmittedToHospital) %>%
+  mutate(listing_description = descrip) %>% 
+  select(-descrip) %>% 
+  right_join(just_form_hr_data_link %>% 
+              select(-WlregAuditId, -InitialFormJustId), by = "JustId")
+
+#
+thor_support_device <- thor_support_device %>%
+
+
+  # join device information by DeviceId
+  left_join(just_form_hr %>% select(ThorSupportDevicePrimary, PX_ID),
+            by = c("DeviceId" = "ThorSupportDevicePrimary")) %>%
+  select(-DeviceId) %>%
+  distinct(.keep_all = TRUE)
+```
+
+```{r}
+#filter to cohort - adults listed since 2018 policy change through 2023
+cand_list = cand_thor %>%
+  filter(CAN_LISTING_DT >= "2018-10-18" & CAN_LISTING_DT < "2024-01-01") %>%
+  filter((CAN_AGE_IN_MONTHS_AT_LISTING / 12) >= 18) %>%
+  filter(WL_ORG == "HR")
+
+#22,396
+```
+
+
+
+```{r}
+
+# select relevant candidate variables
+cand_list_final = cand_list %>%
+  select(PX_ID, PERS_ID, CAN_INIT_STAT, CAN_AGE_IN_MONTHS_AT_LISTING, CAN_GENDER, CAN_RACE_SRTR, CAN_ETHNICITY_SRTR, CAN_DGN, CAN_BMI, CAN_DIAB_TY, CAN_CEREB_VASC, CAN_PERIPH_VASC, CAN_REM_CD, CAN_LISTING_DT, CAN_REM_DT, CAN_ECMO, CAN_IABP,CAN_PULM_ART_MEAN, PERS_OPTN_DEATH_DT, PERS_SSA_DEATH_DT, CAN_DEATH_DT, CAN_AGE_AT_LISTING)
+
+cand_list_px_ids = cand_list %>% pull(PX_ID)
+
+# select relevant hemodynamic variables
+risk_strat_data_hr = risk_strat_data_hr %>%
+  filter(PX_ID %in% cand_list_px_ids)
+risk_strat_final = risk_strat_data_hr %>% select(PX_ID, ChangeDt, HemoDt, HemoSbp, HemoDbp, HemoPcwp, HemoPasp, HemoPadp, HemoCvp, HemoCardiacOutput, HemoCardiacIndex, HemoRestingHeartRate, HemoMeanPressure, HrSevFailCreatinine, HrSevFailBnp,HrSevFailBilirubin, HrSevFailCreatinineDt, HrSevFailBnpDt, HrSevFailBilirubinDt, HrSevFailAlbumin,HrSevFailAlbuminDt, HrSevFailSodium,HrSevFailSodiumDt,HrSevFailNtBnpType)
+
+# select only variables at initial listing
+cand_list_final = cand_list_final %>%
+  left_join(risk_strat_final, by = "PX_ID") %>%
+  filter(CAN_LISTING_DT == as.Date(ChangeDt))
+risk_strat_data_hr
+
+```
+
+```{r}
+#load("C:/Users/mwhite10/Downloads/thor_support_device.RData")
+
+```
+
+
+```{r}
+
+# remove status 5s
+at_listing = cand_list_final %>%
+  filter(CAN_INIT_STAT != 2150)
+
+#21429 - 756 status 5s
+
+#join device variables
+at_listing = at_listing %>%
+  left_join(thor_support_device)
+
+
+# determine if patient had a support device prior to their date of hemodynamics measurements
+at_listing = at_listing %>%
+  mutate(any_device_pre_hemo = ifelse(ImplantDt < as.Date(HemoDt), 1, NA)) %>%
+  group_by(PX_ID) %>%
+  fill(any_device_pre_hemo, .direction = "downup")
+  
+at_listing %>%
+  select(HemoDt, ImplantDt, any_device_pre_hemo)
+  
+at_listing = at_listing %>%
+  group_by(PX_ID) %>%
+  arrange(ImplantDt) %>%
+  slice(1)
+
+# remove patients with pre-hemodynamic device support
+at_listing = at_listing %>%
+  filter(is.na(any_device_pre_hemo))
+#14881 - 6548 devices at listing
+
+# remove patients with no hemodynamic measurements
+at_listing = at_listing %>%
+  filter(!is.na(HemoDt))
+#14359 - 522 no hemodynamics
+
+#old/pediatric statuses - remove
+at_listing = at_listing %>% filter(
+  !(CAN_INIT_STAT %in% c(2010,2020))
+)
+#14,357 2 pediatric statuses
+
+table(at_listing$CAN_INIT_STAT)
+
+
+```
+
+
+```{r}
+# separate people with listings at multiple centers
+single_listings = at_listing %>% group_by(PERS_ID) %>%
+  filter(n() == 1) %>%
+  mutate(last_wait_date = CAN_REM_DT,
+         last_rem_cd = CAN_REM_CD)
+
+multi_listings = at_listing %>%
+  group_by(PERS_ID) %>%
+  filter(n() > 1)
+
+# categorize concurrent listings as those occurring at multiple centers within an overlapping time period
+# combine concurrent listings into one per candidate, using their earliest listing information and their latest outcome information
+multi_listings_reduced = multi_listings %>%
+  arrange(PERS_ID, CAN_LISTING_DT) %>%
+  group_by(PERS_ID) %>%
+  mutate(
+    concurrent = case_when(
+      CAN_REM_DT > lead(CAN_LISTING_DT) & CAN_REM_DT < lead(CAN_REM_DT) & !(CAN_REM_CD %in% c(4,8, 13)) ~ 1,
+      TRUE ~ 0
+    )
+  ) %>%
+  mutate(
+    last_wait_date = case_when(
+      lag(concurrent == 1) & concurrent == 0 ~ CAN_REM_DT,
+      TRUE ~ NA
+    ),
+    last_rem_cd = case_when(
+      lag(concurrent == 1) & concurrent == 0 ~ CAN_REM_CD,
+      TRUE ~ NA
+    )
+  ) %>%
+  fill(last_wait_date, last_rem_cd, .direction = "up") %>%
+  select(-concurrent) %>%
+  slice(1) %>%
+  mutate(
+    last_wait_date = case_when(
+      is.na(last_wait_date) ~ CAN_REM_DT,
+      TRUE ~ last_wait_date
+    ),
+    last_rem_cd = case_when(
+      is.na(last_rem_cd) ~ CAN_REM_CD,
+      TRUE ~ last_rem_cd
+    )
+  )
+
+#recombine data sets
+final_data = rbind(single_listings, multi_listings_reduced)
+
+#14079
+save(final_data, file = "final_data_hemo.RData")
+
+
+```
+
+```{r}
+# strobe diagram (Supplemental table 1)
+
+
+strobe_autowidth <- function(top_text, right_text, bottom_text,
+                             top_xy = c(.22, .82), right_xy = c(.62, .50),
+                             bottom_xy = c(.22, .18),        # centers (npc)
+                             branch_y = .50,                  # y on spine for side branch
+                             fontsize = 11, lineheight = 1.1,
+                             pad_x = unit(3, "mm"), pad_y = unit(3, "mm"),
+                             lwd = 1) {
+
+  gp_txt <- gpar(fontsize = fontsize, lineheight = lineheight)
+
+  g_top    <- textGrob(top_text,    just = c("left","centre"), gp = gp_txt)
+  g_right  <- textGrob(right_text,  just = c("left","centre"), gp = gp_txt)
+  g_bottom <- textGrob(bottom_text, just = c("left","centre"), gp = gp_txt)
+
+  w_top    <- grobWidth(g_top)    + 2*pad_x;  h_top    <- grobHeight(g_top)    + 2*pad_y
+  w_right  <- grobWidth(g_right)  + 2*pad_x;  h_right  <- grobHeight(g_right)  + 2*pad_y
+  w_bottom <- grobWidth(g_bottom) + 2*pad_x;  h_bottom <- grobHeight(g_bottom) + 2*pad_y
+
+  x_top    <- unit(top_xy[1], "npc");    y_top    <- unit(top_xy[2], "npc")
+  x_right  <- unit(right_xy[1], "npc");  y_right  <- unit(right_xy[2], "npc")
+  x_bottom <- unit(bottom_xy[1], "npc"); y_bottom <- unit(bottom_xy[2], "npc")
+  y_branch <- unit(branch_y, "npc")
+
+
+  r_top    <- rectGrob(x_top,    y_top,    width = w_top,    height = h_top,    gp = gpar(fill="white", col="black", lwd=lwd))
+  r_right  <- rectGrob(x_right,  y_right,  width = w_right,  height = h_right,  gp = gpar(fill="white", col="black", lwd=lwd))
+  r_bottom <- rectGrob(x_bottom, y_bottom, width = w_bottom, height = h_bottom, gp = gpar(fill="white", col="black", lwd=lwd))
+
+
+  t_top    <- editGrob(g_top,    x = x_top    - w_top/2    + pad_x, y = y_top)
+  t_right  <- editGrob(g_right,  x = x_right  - w_right/2  + pad_x, y = y_right)
+  t_bottom <- editGrob(g_bottom, x = x_bottom - w_bottom/2 + pad_x, y = y_bottom)
+
+
+  spine <- segmentsGrob(x0 = x_top, y0 = y_top - h_top/2,
+                        x1 = x_bottom, y1 = y_bottom + h_bottom/2,
+                        gp = gpar(lwd = lwd),
+                        arrow = arrow(type="closed", length = unit(3, "mm")))
+  branch <- segmentsGrob(x0 = x_top, y0 = y_branch,
+                         x1 = x_right - w_right/2, y1 = y_right,
+                         gp = gpar(lwd = lwd),
+                         arrow = arrow(type="closed", length = unit(2.5, "mm")))
+
+  gTree(children = gList(r_top, r_right, r_bottom,
+                         t_top, t_right, t_bottom,
+                         spine, branch))
+}
+top_txt <- "Adult Heart Transplant\nRegistrations\n10/18/2018–12/31/2023\nN=22,396"
+
+right_txt <- paste(
+  "Exclusion criteria:",
+  "- Status 5 candidates (N=756)",
+  "- Patients with no hemodynamics prior to MCS (N=6,548)",
+  "- Patients with no hemodynamics (N=522)",
+  "- Patients with pediatric statuses (N=2)",
+  "- Non–first registrations (N=297)", sep = "\n")
+
+bottom_txt <- paste(
+  "Final Cohort (N=14,079)",
+  "30-day outcomes:",
+  "- Died or Removed for Deterioration (N=318)",
+  "- Transplanted (N=5,665)",
+  "- Removed for other reason (N=146)",
+  "- Remained on Waitlist (N=7,950)", sep = "\n")
+
+p <- strobe_autowidth(top_txt, right_txt, bottom_txt,
+                      right_xy = c(.58, .50),  # move right box closer if you want
+                      fontsize = 11, lineheight = 1.1)
+
+grid::grid.newpage(); grid::grid.draw(p)
+
+# save
+ggplot2::ggsave("strobe_autowidth.png", plot = p, width = 11, height = 6, bg = "white")
+
+
+```
+

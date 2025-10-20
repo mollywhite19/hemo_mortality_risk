@@ -1,0 +1,3276 @@
+---
+title: "Final Hemo Analysis"
+output: html_document
+date: "2025-10-16"
+---
+
+
+```{r setup, include=FALSE}
+library(knitr)
+
+opts_chunk$set(cache = TRUE, warning=FALSE, message=FALSE, tidy.opts=list(width.cutoff=60))
+
+rm(list=ls())
+library(dplyr)
+library(haven)
+library(tidyverse)
+library(zoo)
+library(lubridate)
+library(tableone)
+library(gtsummary)
+library(survival)
+library(survminer)
+library(gtools)
+library(sjPlot)
+library(sjmisc)
+library(sjlabelled)
+library(tidycmprsk)
+library(ggsurvfit)
+library(cmprsk)
+library(coxme)
+library(gtsummary)
+library(table1)
+library(patchwork)
+library(cowplot)
+library(gtsummary)
+library(dplyr)
+```
+
+## Load the data
+
+```{r}
+# initial_listing_state <- read_csv("initial_listing_state.csv", show_col_types = FALSE)
+# problems_init <- problems(initial_listing_state)
+
+#load("hemo_final_list.RData")
+load("C:/Users/mwhite10/Documents/hemo_heart_tx/final_data_hemo.RData")
+```
+
+
+
+
+
+
+
+```{r}
+# define death date and last date (defined if removed for some reason)
+final_data = final_data %>% 
+  mutate(
+    death_date_min = pmin(CAN_DEATH_DT, PERS_SSA_DEATH_DT, PERS_OPTN_DEATH_DT, na.rm = T),
+    last_date = pmin(last_wait_date, death_date_min, na.rm = T)
+  ) 
+
+
+```
+
+
+
+
+#Multiple different calculated metrics have been added
+Add CPO = (MAP*CO)/451
+ - Add PAPI = (PAs-PAd/RA)
+ - Add LVSWI (LV stroke work index) = ((CI/HR)x1000)x(MAP-PCWP)x0.0136
+ - Add RVSWI = (CI/HR)x1000)x(MPAP-RA)x0.0136
+
+```{r}
+# assign statuses
+initial_listing_hd <- final_data %>% mutate(status_group   = case_when(CAN_INIT_STAT == 2110 ~ "Status 1",
+          CAN_INIT_STAT == 2120 ~ "Status 2",
+          CAN_INIT_STAT == 2130 ~ "Status 3",
+          CAN_INIT_STAT == 2140 ~ "Status 4",
+          CAN_INIT_STAT == 2150 ~ "Status 5",
+          CAN_INIT_STAT == 2160 ~ "Status 6",
+          TRUE ~ "Inactive"))
+
+#calculat eGFR
+calculate_eGFR_2021 <- function(creatinine, age, gender) {
+  age_years <- age/12
+  k <- ifelse(gender == "F", 0.7, 0.9)
+  a <- ifelse(gender == "F", -0.241, -0.302)
+  eGFR <- 142 * 
+          pmin(creatinine/k, 1)^a * 
+          pmax(creatinine/k, 1)^(-1.200) * 
+          0.9938^age_years * 
+          ifelse(gender == "F", 1.012, 1)
+  return(eGFR)
+}
+
+initial_listing_hd$eGFR <- calculate_eGFR_2021(
+  creatinine = initial_listing_hd$HrSevFailCreatinine,
+  age = initial_listing_hd$CAN_AGE_IN_MONTHS_AT_LISTING,
+  gender = initial_listing_hd$CAN_GENDER
+)
+
+
+initial_listing_hd <- initial_listing_hd %>%
+  rename( BNP = HrSevFailBnp, Bili = HrSevFailBilirubin , Alb = HrSevFailAlbumin, Sod = HrSevFailSodium)
+
+initial_listing_hd = initial_listing_hd %>%
+  mutate(NTPro = case_when(
+    is.na(HrSevFailNtBnpType) | HrSevFailNtBnpType == "BNP" ~ 0,
+    TRUE ~ 1
+  ))
+
+# impute missing variables
+median_egfr = median(initial_listing_hd$eGFR, na.rm = T)
+median_bnp = median(initial_listing_hd$BNP, na.rm = T)
+median_bili = median(initial_listing_hd$Bili, na.rm = T)
+median_alb = median(initial_listing_hd$Alb, na.rm = T)
+median_sod = median(initial_listing_hd$Sod, na.rm = T)
+
+initial_listing_hd = initial_listing_hd %>%
+  mutate(
+    eGFR = case_when(
+      is.na(eGFR) ~ median_egfr,
+      TRUE ~ eGFR
+    ),
+    BNP = case_when(
+      is.na(BNP) ~ median_bnp,
+      TRUE ~ BNP
+    ),
+    Bili = case_when(
+      is.na(Bili) ~ median_bili,
+      TRUE ~ Bili
+    ),
+    Alb = case_when(
+      is.na(Alb) ~ median_alb,
+      TRUE ~ Alb
+    ),
+    Sod = case_when(
+      is.na(Sod) ~ median_sod,
+      TRUE ~ Sod
+    )
+  )
+
+initial_listing_hd <- initial_listing_hd %>%
+  mutate(
+    log_eGFR = log10(eGFR + 1),
+    log_BNP = log10(BNP + 1),
+    log_Bili = log10(Bili + 1)
+  )
+
+# define hemodynamics
+initial_listing_hd <- initial_listing_hd %>% mutate(API = (HemoSbp - HemoDbp)/HemoPcwp,
+                                      PAPI = (HemoPasp - HemoPadp)/HemoCvp,
+                                      MAP = (2/3)*HemoDbp + (1/3)*HemoSbp,
+                                      CPO = MAP*HemoCardiacOutput/451,
+                                      LVSWI = ((HemoCardiacIndex/HemoRestingHeartRate)*1000)*(MAP-HemoPcwp)*0.0136,
+                                      RVSWI = ((HemoCardiacIndex/HemoRestingHeartRate)*1000)*(HemoMeanPressure-HemoCvp)*0.0136,
+                                      RVCPO = ((CAN_PULM_ART_MEAN - HemoCvp) * HemoCardiacOutput) / 451,
+                                      RVMPS = PAPI*RVCPO*1.5,
+                                      PVR = (HemoMeanPressure -HemoPcwp)/HemoCardiacOutput)
+
+initial_listing_hd <- do.call(data.frame, 
+                   lapply(initial_listing_hd,
+                          function(API) replace(API, is.infinite(API), NA)))
+
+initial_listing_hd <- do.call(data.frame,
+                   lapply(initial_listing_hd,
+                          function(PAPI) replace(PAPI, is.infinite(PAPI), NA)))
+
+
+
+```
+
+
+
+
+# Filter for survival data
+
+```{r}
+
+
+#Define end of follow up if patient not removed from the waitlist
+dataset_end_date <- as.Date("2025-01-01")
+df_km_waitlist <- initial_listing_hd %>% mutate(period_end_dt = if_else(is.na(last_wait_date) == TRUE, dataset_end_date, last_wait_date))
+
+# define possible outcomes for the patient
+df_km_waitlist = df_km_waitlist %>%
+  mutate(
+    outcome = case_when(
+      period_end_dt >= "2025-01-01" ~ "censor",
+      last_rem_cd == 4 ~ "transplanted",
+      last_date >= death_date_min | last_rem_cd == 13 ~ "died or deteriorated",
+      TRUE ~ "removed for other reason"
+    )
+  )
+
+#outcome/event variable for modelling
+df_km_waitlist<- df_km_waitlist %>% 
+  mutate(event = case_when(outcome == "censor" ~ 0,
+                           outcome == "died or deteriorated" ~ 1,
+                           outcome == "transplanted" ~ 2,
+                           TRUE ~ 3
+           ))
+
+#Create the time variable
+df_km_waitlist$period_end_dt<-as.Date(df_km_waitlist$period_end_dt)
+df_km_waitlist$CAN_LISTING_DT<-as.Date(df_km_waitlist$CAN_LISTING_DT)
+
+df_km_waitlist <- df_km_waitlist %>% mutate(time = period_end_dt - CAN_LISTING_DT)
+
+#remove unusual hemodynamic values
+df_km_waitlist$API[    df_km_waitlist$API<0]<-NA
+df_km_waitlist$PAPI[  df_km_waitlist$PAPI<0]<-NA
+df_km_waitlist$RVSWI[df_km_waitlist$RVSWI<0]<-NA
+
+df_km_waitlist$MPS<-(df_km_waitlist$API*df_km_waitlist$CPO)/2
+df_km_waitlist$Severe.Hemodynamic.Instability<-"N"
+df_km_waitlist$Severe.Hemodynamic.Instability[df_km_waitlist$HemoSbp<90 & df_km_waitlist$HemoCardiacIndex<1.8 & df_km_waitlist$HemoPcwp>15]<-"Y"
+
+
+# define median for modelling
+#quantile(df_km_waitlist$API, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$PAPI, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$MAP, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$CPO, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$LVSWI, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$RVSWI, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$HemoSbp, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$HemoPcwp, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$HemoCardiacIndex, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$MPS, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$RVCPO, probs = seq(0, 1, 1/2), na.rm = TRUE)
+#quantile(df_km_waitlist$PVR, probs = seq(0, 1, 1/2), na.rm = TRUE)
+
+df_km_waitlist2 <- df_km_waitlist %>% mutate(API_median = ifelse(API < 1.928571, "Low","High"),
+                                            PAPI_median = ifelse(PAPI < 2.5, "Low", "High"),
+                                            MAP_median  = ifelse(MAP < 80.3333,"Low", "High"),   
+                                            CPO_median  = ifelse(CPO < 0.50,"Low", "High"),
+                                            LVSWI_median= ifelse(LVSWI < 22.013023, "Low", "High"),
+                                            RVSWI_median= ifelse(RVSWI < 6.070725, "Low", "High"),
+                                            Sbp_median  = ifelse(HemoSbp < 103,"Low", "High"),
+                                            Pcwp_median = ifelse(HemoPcwp >= 17, "High", "Low"),
+                                            CI_median   = ifelse(HemoCardiacIndex < 2.10, "Low", "High"),
+                                            MPS_median   = ifelse(MPS < 0.7298, "Low", "High"),
+                                            RVCPO_median = ifelse(RVCPO < 0.1571, "Low", "High"),
+                                            RVMPS_median = ifelse(RVMPS < 0.6373, "Low", "High"),
+                                            PVR_median = ifelse(PVR >= 2.2449, "High", "Low"))
+
+#binned based on established clinical criteria
+df_km_waitlist2 <- df_km_waitlist2 %>% mutate(API_bin = ifelse(API < 1.45, "Low","High"),
+                                            PAPI_bin = ifelse(PAPI < 2, "Low", "High"),
+                                            MAP_bin  = ifelse(MAP < 100,"Low", "High"),   
+                                            CPO_bin  = ifelse(CPO < 0.6,"Low", "High"),
+                                            LVSWI_bin= ifelse(LVSWI < 20, "Low", "High"),
+                                            RVSWI_bin= ifelse(RVSWI < 6, "Low", "High"),
+                                            Sbp_bin  = ifelse(HemoSbp < 90,"Low", "High"),
+                                            Pcwp_bin = ifelse(HemoPcwp < 15, "Low", "High"),
+                                            CI_bin   = ifelse(HemoCardiacIndex < 1.8, "Low", "High"),
+                                            MPS_bin   = ifelse(MPS < 0.5, "Low", "High"),
+                                            RVCPO_bin = ifelse(RVCPO < 0.16666, "Low", "High"),
+                                            RVMPS_bin = ifelse(RVMPS < 0.5, "Low", "High"),
+                                            PVR_bin = ifelse(PVR <= 3, "Low", "High"))
+
+
+df_km_waitlist2 <- df_km_waitlist2 %>% mutate(status_group = as.factor(status_group))
+#factor variable for analysis
+df_km_waitlist2 <- df_km_waitlist2 %>% 
+  mutate(
+    event = case_when(
+      event == 0 ~ "0",
+      event == 1 ~ "1",
+      event == 2 ~ "2",
+      TRUE ~ as.character(event)  # Handles any unexpected values
+    ) %>% as.factor()
+  )
+
+#Shock criteria
+df_km_waitlist2 <- df_km_waitlist2 %>%
+  mutate(SHI = if_else(HemoSbp < 90 & HemoCardiacIndex < 1.8 & HemoPcwp > 15, "Y", "N"))
+df_km_waitlist2$SHI[is.na(df_km_waitlist2$SHI)]<-"N"
+
+
+#============================================================================================================================
+
+#adjust outcomes to be within 30 days or 1 year, censor outcomes that occur after 30 days or 1 year
+df_km_waitlist_adjusted2 <- df_km_waitlist2 %>%
+  mutate(
+    adjusted_time = pmin(time, 365), 
+    adj_time30 = pmin(time, 30),
+    adjusted_event = ifelse(time > 365, "0", as.character(event)) %>% as.factor(),
+    adj_event30 = ifelse(time > 30, "0", as.character(event)) %>% as.factor()
+  )
+
+df_km_waitlist_adjusted3 <- df_km_waitlist_adjusted2 %>%
+  mutate(across(c(API, PAPI, CPO, LVSWI, RVSWI,HemoSbp,HemoPcwp,HemoCardiacIndex,MPS,RVMPS,RVCPO,PVR), ~ scale(.), .names = "{.col}.SD"))
+
+
+
+
+
+```
+
+
+```{r}
+# refactor pvr and pcwp so that low is the baseline (high represents worse outcomes)
+df_km_waitlist_adjusted2 <- df_km_waitlist_adjusted2 |>
+  dplyr::mutate(PVR_bin = fct_relevel(as.factor(PVR_bin), "Low"))
+df_km_waitlist_adjusted2 <- df_km_waitlist_adjusted2 |>
+  dplyr::mutate(Pcwp_bin = fct_relevel(as.factor(Pcwp_bin), "Low"))
+
+df_km_waitlist_adjusted2 <- df_km_waitlist_adjusted2 |>
+  dplyr::mutate(PVR_median = fct_relevel(as.factor(PVR_median), "Low"))
+df_km_waitlist_adjusted2 <- df_km_waitlist_adjusted2 |>
+  dplyr::mutate(Pcwp_median = fct_relevel(as.factor(Pcwp_median), "Low"))
+
+
+```
+
+
+
+#Competing risks analysis
+
+```{r}
+
+CRR_analysis <- function(data, time_var, event_var, predictors, failcode = 1, cencode = 0) {
+  fits <- lapply(predictors, function(predictor) {
+    fml <- as.formula(paste("Surv(", time_var, ",", event_var, ") ~", predictor))
+    tidycmprsk::crr(fml, data = data, failcode = failcode, cencode = cencode)
+  })
+  tbls <- lapply(seq_along(fits), function(i) {
+    gtsummary::tbl_regression(fits[[i]], exponentiate = TRUE) |>
+      gtsummary::add_global_p() |>
+      gtsummary::modify_header(label ~ paste0(predictors[[i]], " (cause=", failcode, ")"))
+  })
+  gtsummary::tbl_stack(tbls)
+}
+
+# new data for status 1 + 2
+df_status12 <-subset(df_km_waitlist_adjusted2,status_group %in% c("Status 1","Status 2"))
+# status 1 + 2 with standard deviation variables
+df_status12_ <-subset(df_km_waitlist_adjusted3,status_group %in% c("Status 1","Status 2"))
+# new data for status 2
+df_status2 <-subset(df_km_waitlist_adjusted2,status_group=="Status 2")
+# status 2 with standard deviation variables
+df_status2_<-subset(df_km_waitlist_adjusted3,status_group=="Status 2")
+
+
+
+# established clinical cutoffs
+predictors <- c("API_bin", "PAPI_bin", "CPO_bin", "LVSWI_bin", "RVSWI_bin","Sbp_bin","Pcwp_bin","CI_bin","MPS_bin", "SHI", "RVCPO_bin","RVMPS_bin", "PVR_bin")
+
+# 30 day outcomes
+# death/deterioration (Table 2)
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors)
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors)
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors)
+# transplant (Supplemental table 3)
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 2)
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 2)
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 2)
+# removal for another reaosn (Supplemental table 5)
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 3)
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 3)
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes
+# death/deterioration (Table 3)
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors)
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors)
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors)
+# transplant (Supplemental table 4)
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+# removal for another reason (Supplemental table 6)
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+
+```
+
+```{r}
+# standard deviation analysis
+predictors <- c("API.SD", "PAPI.SD", "CPO.SD", "LVSWI.SD", "RVSWI.SD","HemoSbp.SD","HemoPcwp.SD","HemoCardiacIndex.SD","MPS.SD","RVCPO.SD","RVMPS.SD", "PVR.SD")
+
+# 30 day outcomes
+# death/deterioration (Table 4)
+CRR_analysis(df_km_waitlist_adjusted3, "adj_time30", "adj_event30", predictors)
+CRR_analysis(df_status12_, "adj_time30", "adj_event30", predictors)
+CRR_analysis(df_status2_, "adj_time30", "adj_event30", predictors)
+# transplant (Supplemental table 7)
+CRR_analysis(df_km_waitlist_adjusted3, "adj_time30", "adj_event30", predictors, failcode = 2)
+CRR_analysis(df_status12_, "adj_time30", "adj_event30", predictors, failcode = 2)
+CRR_analysis(df_status2_, "adj_time30", "adj_event30", predictors, failcode = 2)
+# removal for another reason (Supplemental table 9)
+CRR_analysis(df_km_waitlist_adjusted3, "adj_time30", "adj_event30", predictors, failcode = 3)
+CRR_analysis(df_status12_, "adj_time30", "adj_event30", predictors, failcode = 3)
+CRR_analysis(df_status2_, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes
+# death/deterioration (Table 5)
+CRR_analysis(df_km_waitlist_adjusted3, "adjusted_time", "adjusted_event", predictors)
+CRR_analysis(df_status12_, "adjusted_time", "adjusted_event", predictors)
+CRR_analysis(df_status2_, "adjusted_time", "adjusted_event", predictors)
+# transplant (Supplemental table 8)
+CRR_analysis(df_km_waitlist_adjusted3, "adjusted_time", "adjusted_event",  predictors, failcode = 2)
+CRR_analysis(df_status12_, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+CRR_analysis(df_status2_, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+# removal for another reason (Supplemental table 10)
+CRR_analysis(df_km_waitlist_adjusted3, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+CRR_analysis(df_status12_, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+CRR_analysis(df_status2_, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+```
+
+
+```{r}
+# counts of variables included in each model (Supplemental Table 2)
+df_km_waitlist_adjusted2 %>% filter(!is.na(API))
+df_km_waitlist_adjusted2 %>% filter(!is.na(PAPI))
+df_km_waitlist_adjusted2 %>% filter(!is.na(CPO))
+df_km_waitlist_adjusted2 %>% filter(!is.na(LVSWI))
+df_km_waitlist_adjusted2 %>% filter(!is.na(RVSWI))
+df_km_waitlist_adjusted2 %>% filter(!is.na(Sbp_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(Pcwp_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(CI_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(MPS_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(SHI))
+df_km_waitlist_adjusted2 %>% filter(!is.na(RVCPO_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(RVMPS_bin))
+df_km_waitlist_adjusted2 %>% filter(!is.na(PVR_bin))
+
+df_status12 %>% filter(!is.na(API))
+df_status12 %>% filter(!is.na(PAPI))
+df_status12 %>% filter(!is.na(CPO))
+df_status12 %>% filter(!is.na(LVSWI))
+df_status12 %>% filter(!is.na(RVSWI))
+df_status12 %>% filter(!is.na(Sbp_bin))
+df_status12 %>% filter(!is.na(Pcwp_bin))
+df_status12 %>% filter(!is.na(CI_bin))
+df_status12 %>% filter(!is.na(MPS_bin))
+df_status12 %>% filter(!is.na(SHI))
+df_status12 %>% filter(!is.na(RVCPO_bin))
+df_status12 %>% filter(!is.na(RVMPS_bin))
+df_status12 %>% filter(!is.na(PVR_bin))
+
+df_status2 %>% filter(!is.na(API))
+df_status2 %>% filter(!is.na(PAPI))
+df_status2 %>% filter(!is.na(CPO))
+df_status2 %>% filter(!is.na(LVSWI))
+df_status2 %>% filter(!is.na(RVSWI))
+df_status2 %>% filter(!is.na(Sbp_bin))
+df_status2 %>% filter(!is.na(Pcwp_bin))
+df_status2 %>% filter(!is.na(CI_bin))
+df_status2 %>% filter(!is.na(MPS_bin))
+df_status2 %>% filter(!is.na(SHI))
+df_status2 %>% filter(!is.na(RVCPO_bin))
+df_status2 %>% filter(!is.na(RVMPS_bin))
+df_status2 %>% filter(!is.na(PVR_bin))
+```
+
+
+
+
+```{r}
+# competing risks regression - controlling for other factors
+multivariable_CRR_analysis <- function(data, time_var, event_var, predictors, failcode = 1, cencode = 0) {
+  fits <- lapply(predictors, function(predictor) {
+    fml <- as.formula(paste("Surv(", time_var, ",", event_var, ") ~", predictor,"+ eGFR + BNP + Bili + Alb + Sod + NTPro"))
+    tidycmprsk::crr(fml, data = data, failcode = failcode, cencode = cencode)
+  })
+  tbls <- lapply(seq_along(fits), function(i) {
+    gtsummary::tbl_regression(fits[[i]], exponentiate = TRUE) |>
+      gtsummary::add_global_p() |>
+      gtsummary::modify_header(label ~ paste0(predictors[[i]], " (cause=", failcode, ")"))
+  })
+  gtsummary::tbl_stack(tbls)
+}
+
+# established clinical thresholds
+predictors <- c("API_bin", "PAPI_bin", "CPO_bin", "LVSWI_bin", "RVSWI_bin","Sbp_bin","Pcwp_bin","CI_bin","MPS_bin", "SHI", "RVCPO_bin","RVMPS_bin", "PVR_bin")
+
+#30 day outcomes - entire cohort (Supplemental table 11)
+# death/deterioration 
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors)
+# transplant
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - entire cohort (Supplemental table 12)
+# death/deterioration
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors)
+# transplant
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+```
+
+```{r}
+# 30 day outcomes - Status 1 + 2 candidates (Supplemental table 13)
+# death/deterioration
+multivariable_CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors)
+# transplant
+multivariable_CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - STatus 1 + 2 candidates (Supplemental table 14)
+# death/deterioration
+multivariable_CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors)
+# transplant
+multivariable_CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+```
+
+```{r}
+# 30 day outcomes - Status 2 candidates (Supplemental table 15)
+# death/deterioration 
+multivariable_CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors)
+# transplant
+multivariable_CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - Status 2 candidates (Supplemental table 16)
+# death/deterioration
+multivariable_CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors)
+# transplant
+multivariable_CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors, failcode = 2)
+# removal for another reason
+multivariable_CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+```
+
+
+
+
+
+```{r}
+# threshold set at median value
+predictors <- c("API_median", "PAPI_median", "CPO_median", "LVSWI_median", "RVSWI_median","Sbp_median","Pcwp_median","CI_median","MPS_median","RVCPO_median","RVMPS_median")
+
+# 30 day outcomes - entire cohort (Supplemental table 17)
+# death/deterioration
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors)
+# transplant
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 2) 
+# removal for another reason
+CRR_analysis(df_km_waitlist_adjusted2, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - entire cohort (Supplemental table 18)
+# death/deterioration
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors)
+# transplant
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event",  predictors, failcode = 2)
+# removal for another reason
+CRR_analysis(df_km_waitlist_adjusted2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+
+
+# 30 day outcomes - Status 1 + 2 candidates (Supplemental table 19)
+# death/deterioration
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors)
+# transplant
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 2) 
+# removal for another reason
+CRR_analysis(df_status12, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - Status 1 + 2 candidates (Supplemental table 18)
+# death/deterioration
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors)
+# transplant
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event",  predictors, failcode = 2)
+# removal for another reason
+CRR_analysis(df_status12, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+
+# 30 day outcomes - Status 2 candidates (Supplemental table 21)
+# death/deterioration
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors)
+# transplant
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 2) 
+# removal for another reason
+CRR_analysis(df_status2, "adj_time30", "adj_event30", predictors, failcode = 3)
+
+# 1 year outcomes - Status 2 candidates (Supplemental table 22)
+# death/deterioration
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors)
+# transplant
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event",  predictors, failcode = 2)
+# removal for another reason
+CRR_analysis(df_status2, "adjusted_time", "adjusted_event", predictors, failcode = 3)
+```
+
+
+
+
+
+
+
+
+
+
+
+```{r}``layout`{r}
+
+
+# make sure the legend is visible on the source plot
+p_with_legend <- pvr_rem + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_rem + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 11))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+
+cowplot::get_panel_component(pvr_rem)
+cowplot::plot_component_names(pvr_rem)
+plots <- list(
+  api_rem, papi_rem, cpo_rem,
+  lvswi_rem, rvswi_rem, sbp_rem,
+  pcwp_rem, ci_rem, mps_rem,
+  shi_rem, rvcpo_rem, rvmps_rem,
+  pvr_rem, legend_plot, legend_plot2
+)
+
+# 3 columns; rows fill automatically
+combined <- wrap_plots(plots, ncol = 3, byrow = TRUE) +
+  plot_annotation( 
+    title = "Cumulative Incidence of Removal for other reasons",
+    theme = theme(plot.title = element_text(hjust = 0.5))
+  )
+
+combined_plot <- ggarrange(
+  pvr_rem, legend_plot, legend_plot2, nrow = 1, ncol = 3, common.legend=TRUE,legend = "bottom", font.label = list(size = 8, face = "bold"))
+ggsave("30day_rem.png", combined, width = 12, height = 12, dpi = 300)
+combined_plot
+
+pvr_rem
+```
+
+
+
+```{r}
+# CIFs - 30 day death/deterioration
+cif_survival_api <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI, data = df_km_waitlist_adjusted2)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_km_waitlist_adjusted2 = df_km_waitlist_adjusted2 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI_full, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.05)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pvr))
+
+pvr_death
+
+
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+combined
+
+ggsave(combined, file = "cifs_30day.pdf", height = 15, width = 15)
+```
+
+
+```{r}
+# CIFs - 1 year death/deterioration
+cif_survival_api <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI, data = df_km_waitlist_adjusted2)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_km_waitlist_adjusted2 = df_km_waitlist_adjusted2 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI_full, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_km_waitlist_adjusted2)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_km_waitlist_adjusted2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pvr))
+
+pvr_death
+
+grid.arrange(pvr_death, pvr_death)
+
+?add_risktable
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+papi[[1]]
+# place p
+grid.arrange(pvr_test)
+
+api_death
+ci[[1]]
+ggsurvfit_build(mps_death, combine_plots = TRUE)[[1]]
+
+ggsave(combined, file = "cifs_1yr.pdf", height = 15, width = 15)
+```
+
+
+```{r}
+# CIFs 30 day death/deterioration (status 1 + 2 candidates)
+cif_survival_api <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_status12)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_status12)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_status12)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_status12)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_status12)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_status12)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_status12)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_status12)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_status12)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI, data = df_status12)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_status12 = df_status12 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI_full, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_status12)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_status12)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_status12)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pvr))
+
+pvr_death
+
+grid.arrange(pvr_death, pvr_death)
+
+?add_risktable
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+papi[[1]]
+# place p
+grid.arrange(pvr_test)
+
+api_death
+ci[[1]]
+ggsurvfit_build(mps_death, combine_plots = TRUE)[[1]]
+
+ggsave(combined, file = "cifs_30day_12.png", height = 15, width = 15)
+```
+
+```{r}
+# CIFS 1 year death/deterioration (Status 1 + 2 candidates)
+cif_survival_api <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_status12)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_status12)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_status12)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_status12)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_status12)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_status12)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_status12)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_status12)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_status12)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI, data = df_status12)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_status12 = df_status12 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI_full, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_status12)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_status12)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_status12)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_status12) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pvr))
+
+pvr_death
+
+grid.arrange(pvr_death, pvr_death)
+
+?add_risktable
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+papi[[1]]
+# place p
+grid.arrange(pvr_test)
+
+api_death
+ci[[1]]
+ggsurvfit_build(mps_death, combine_plots = TRUE)[[1]]
+
+ggsave(combined, file = "cifs_1yr_12.pdf", height = 15, width = 15)
+```
+
+```{r}
+# CIFs 30 day death/deterioration (Status 2 candidates)
+cif_survival_api <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_status2)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ API_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_status2)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PAPI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_status2)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CPO_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_status2)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ LVSWI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_status2)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVSWI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_status2)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Sbp_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_status2)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ Pcwp_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_status2)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ CI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_status2)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ MPS_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI, data = df_status2)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_status2 = df_status2 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ SHI_full, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_status2)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVCPO_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_status2)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ RVMPS_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_status2)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adj_time30, adj_event30) ~ PVR_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,30)) +
+  theme_minimal() +
+  ylim(c(0,0.06)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 25, y = 0.005, label = paste("p", p_value_pvr))
+
+pvr_death
+
+grid.arrange(pvr_death, pvr_death)
+
+?add_risktable
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+papi[[1]]
+# place p
+grid.arrange(pvr_test)
+
+api_death
+ci[[1]]
+ggsurvfit_build(mps_death, combine_plots = TRUE)[[1]]
+
+ggsave(combined, file = "cifs_30day_2.pdf", height = 15, width = 15)
+```
+
+
+
+```{r}
+# CIFs 1 year death/deterioration (status 2 candidates)
+cif_survival_api <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_status2)
+data = cif_survival_api$tidy %>% filter(outcome == 1)
+p_value_api <- cif_survival_api[["cmprsk"]][["Tests"]][1,2]
+p_value_api = ifelse(round(p_value_api,3) == 0, "<0.05", paste("=", as.character(round(p_value_api,3))))
+
+api_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ API_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "API",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_api))
+
+cif_survival_papi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_status2)
+data = cif_survival_papi$tidy %>% filter(outcome == 1)
+p_value_papi <- cif_survival_papi[["cmprsk"]][["Tests"]][1,2]
+p_value_papi = ifelse(round(p_value_papi,3) == 0, "<0.05", paste("=", as.character(round(p_value_papi,3))))
+
+papi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PAPI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PAPI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_papi))
+
+cif_survival_cpo <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_status2)
+data = cif_survival_cpo$tidy %>% filter(outcome == 1)
+p_value_cpo <- cif_survival_cpo[["cmprsk"]][["Tests"]][1,2]
+p_value_cpo = ifelse(round(p_value_cpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_cpo,3))))
+
+cpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CPO_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_cpo))
+
+cif_survival_lvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_status2)
+data = cif_survival_lvswi$tidy %>% filter(outcome == 1)
+p_value_lvswi <- cif_survival_lvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_lvswi = ifelse(round(p_value_lvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_lvswi,3))))
+
+lvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ LVSWI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "LVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_lvswi))
+
+cif_survival_rvswi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_status2)
+data = cif_survival_rvswi$tidy %>% filter(outcome == 1)
+p_value_rvswi <- cif_survival_rvswi[["cmprsk"]][["Tests"]][1,2]
+p_value_rvswi = ifelse(round(p_value_rvswi,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvswi,3))))
+
+rvswi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVSWI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVSWI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvswi))
+
+cif_survival_sbp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_status2)
+data = cif_survival_sbp$tidy %>% filter(outcome == 1)
+p_value_sbp <- cif_survival_sbp[["cmprsk"]][["Tests"]][1,2]
+p_value_sbp = ifelse(round(p_value_sbp,3) == 0, "<0.05", paste("=", as.character(round(p_value_sbp,3))))
+
+sbp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Sbp_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Sbp",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_sbp))
+
+cif_survival_pcwp <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_status2)
+data = cif_survival_pcwp$tidy %>% filter(outcome == 1)
+p_value_pcwp <- cif_survival_pcwp[["cmprsk"]][["Tests"]][1,2]
+p_value_pcwp = ifelse(round(p_value_pcwp,3) == 0, "<0.05", paste("=", as.character(round(p_value_pcwp,3))))
+
+pcwp_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ Pcwp_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PCWP",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pcwp))
+
+cif_survival_ci <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_status2)
+data = cif_survival_ci$tidy %>% filter(outcome == 1)
+p_value_ci <- cif_survival_ci[["cmprsk"]][["Tests"]][1,2]
+p_value_ci = ifelse(round(p_value_ci,3) == 0, "<0.05", paste("=", as.character(round(p_value_ci,3))))
+
+ci_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ CI_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "CI",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_ci))
+
+cif_survival_mps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_status2)
+data = cif_survival_mps$tidy %>% filter(outcome == 1)
+p_value_mps <- cif_survival_mps[["cmprsk"]][["Tests"]][1,2]
+p_value_mps = ifelse(round(p_value_mps,3) == 0, "<0.05", paste("=", as.character(round(p_value_mps,3))))
+
+mps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ MPS_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "MPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_mps))
+
+cif_survival_shi <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI, data = df_status2)
+data = cif_survival_shi$tidy %>% filter(outcome == 1)
+p_value_shi <- cif_survival_shi[["cmprsk"]][["Tests"]][1,2]
+p_value_shi = ifelse(round(p_value_shi,3) == 0, "<0.05", paste("=", as.character(round(p_value_shi,3))))
+
+df_status2 = df_status2 %>%
+  mutate(
+    SHI_full = ifelse(SHI == "Y", "Yes", "No")
+  )
+shi_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ SHI_full, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "Shock Criteria",
+    color = "Shock Criteria"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_shi))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_status2)
+data = cif_survival_rvcpo$tidy %>% filter(outcome == 1)
+p_value_rvcpo <- cif_survival_rvcpo[["cmprsk"]][["Tests"]][1,2]
+p_value_rvcpo = ifelse(round(p_value_rvcpo,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvcpo,3))))
+
+rvcpo_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVCPO_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVCPO",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvcpo))
+
+cif_survival_rvmps <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_status2)
+data = cif_survival_rvmps$tidy %>% filter(outcome == 1)
+p_value_rvmps <- cif_survival_rvmps[["cmprsk"]][["Tests"]][1,2]
+p_value_rvmps = ifelse(round(p_value_rvmps,3) == 0, "<0.05", paste("=", as.character(round(p_value_rvmps,3))))
+
+rvmps_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ RVMPS_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "RVMPS",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_rvmps))
+
+cif_survival_pvr <- tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_status2)
+data = cif_survival_pvr$tidy %>% filter(outcome == 1)
+p_value_pvr <- cif_survival_pvr[["cmprsk"]][["Tests"]][1,2]
+p_value_pvr = ifelse(round(p_value_pvr,3) == 0, "<0.05", paste("=", as.character(round(p_value_pvr,3))))
+
+pvr_death = tidycmprsk::cuminc(Surv(adjusted_time, adjusted_event) ~ PVR_bin, data = df_status2) %>%
+  ggcuminc(outcome = "1") +
+  add_risktable() +
+  theme_bw() +
+  labs(
+    x = "Days",
+    y = "Cumulative Incidence",
+    title = "PVR",
+    color = "Hemodynamic Bin"
+    )+
+  scale_ggsurvfit()+
+  scale_x_continuous(limits =c(0,365)) +
+  theme_minimal() +
+  ylim(c(0,0.1)) +
+  theme_bw() +
+  theme(
+    legend.position = "none"
+  ) +
+  annotate("text", x = 300, y = 0.01, label = paste("p", p_value_pvr))
+
+pvr_death
+
+grid.arrange(pvr_death, pvr_death)
+
+?add_risktable
+api = ggsurvfit_build(api_death, combine_plots = TRUE)
+papi = ggsurvfit_build(papi_death, combine_plots = TRUE)
+cpo = ggsurvfit_build(cpo_death, combine_plots = TRUE)
+lvswi = ggsurvfit_build(lvswi_death, combine_plots = TRUE)
+rvswi = ggsurvfit_build(rvswi_death, combine_plots = TRUE)
+sbp = ggsurvfit_build(sbp_death, combine_plots = TRUE)
+pcwp = ggsurvfit_build(pcwp_death, combine_plots = TRUE)
+ci = ggsurvfit_build(ci_death, combine_plots = TRUE)
+mps = ggsurvfit_build(mps_death, combine_plots = TRUE)
+shi = ggsurvfit_build(shi_death, combine_plots = TRUE)
+rvcpo = ggsurvfit_build(rvcpo_death, combine_plots = TRUE)
+rvmps = ggsurvfit_build(rvmps_death, combine_plots = TRUE)
+pvr = ggsurvfit_build(pvr_death, combine_plots = TRUE)
+
+
+p_with_legend <- pvr_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+
+shi_with_legend <- shi_death + theme(legend.position = "right",
+                                   legend.title = element_text(size = 16),
+                                   legend.text = element_text(size = 14))
+shi_with_legend
+#extract only legend
+leg <- cowplot::get_legend(p_with_legend)
+leg2 <- cowplot::get_legend(shi_with_legend)
+legend_plot <- cowplot::ggdraw(leg)
+legend_plot2 <- cowplot::ggdraw(leg2)
+# reconstruct original figure print with risktables
+combined = patchwork::wrap_plots(
+api[[1]],
+papi[[1]],
+cpo[[1]],
+lvswi[[1]],
+api[[2]],
+papi[[2]],
+cpo[[2]],
+lvswi[[2]],
+api[[3]],
+papi[[3]],
+cpo[[3]],
+lvswi[[3]],
+rvswi[[1]],
+sbp[[1]],
+pcwp[[1]],
+ci[[1]],
+rvswi[[2]],
+sbp[[2]],
+pcwp[[2]],
+ci[[2]],
+rvswi[[3]],
+sbp[[3]],
+pcwp[[3]],
+ci[[3]],
+mps[[1]],
+shi[[1]],
+rvcpo[[1]],
+rvmps[[1]],
+mps[[2]],
+shi[[2]],
+rvcpo[[2]],
+rvmps[[2]],
+mps[[3]],
+shi[[3]],
+rvcpo[[3]],
+rvmps[[3]],
+pvr[[1]],
+legend_plot,
+legend_plot2,
+plot_spacer(),
+pvr[[2]],
+plot_spacer(),
+plot_spacer(),
+plot_spacer(),
+pvr[[3]],
+
+ncol = 4,
+heights = c(0.7,0.15,0.15,0.7,0.15,0.15,0.7,0.15,0.15,0.7, 0.15,0.15)
+
+)
+
+
+ggsave(combined, file = "cifs_1yr_2.pdf", height = 15, width = 15)
+```
+
+
+```{r}
+
+# add diagnosis and race for table 1
+df_km_waitlist_adjusted2 = df_km_waitlist_adjusted2 %>%
+  mutate(
+    diagnosis = case_when(
+      CAN_DGN %in% c(1000,1001,1002,1004,1005,1006,1049) ~ "Dilated Myopathy",
+      CAN_DGN %in% c(1203,1205,1206,1207) ~ "Congenital",
+      CAN_DGN %in% c(1050,1051,1052,1053,1054,1099) ~ "Restrictive",
+      CAN_DGN == 1003 ~ "Familial",
+      CAN_DGN == 1007 ~ "Ischemic",
+      TRUE ~ "Other"
+    ),
+    race = case_when(
+      CAN_RACE_SRTR == "WHITE" ~ "White",
+      CAN_RACE_SRTR == "BLACK" ~ "Black",
+      CAN_RACE_SRTR == "ASIAN" ~ "Asian",
+      TRUE ~ "Other"
+    )
+  )
+
+df_km_waitlist_adjusted2 %>% count(diagnosis)
+
+
+```
+
+```{r}
+# Table 1
+
+make_table1 <- function(data) {
+  cat_vars  <- c("diagnosis", "CAN_GENDER", "race", "CAN_ETHNICITY_SRTR", "SHI")
+  cont_vars <- c("CAN_AGE_AT_LISTING", "API", "PAPI", "CPO", "LVSWI", "RVSWI",
+                 "HemoSbp", "HemoPcwp", "HemoCardiacIndex", "MPS", "RVCPO", "RVMPS", "PVR")
+
+  df_km_waitlist_adjusted2 %>%
+    select(status_group, all_of(cat_vars), all_of(cont_vars)) %>%
+    tbl_summary(
+      by = status_group,
+      include = c(cat_vars, cont_vars),
+      # show cats as n (%) and continuous as median (IQR) + mean (SD)
+      type = list(all_of(cont_vars) ~ "continuous2"),
+      statistic = list(
+        all_categorical()   ~ "{n} ({p}%)",
+        all_of(cont_vars) ~ c("{mean} ({sd})")
+      ),
+      digits = list(all_continuous() ~ 2),
+      # add explicit missing rows where present
+      missing = "ifany",
+      missing_text = "(Missing)"
+    ) %>%
+    add_overall() %>%         # adds the Overall column
+    bold_labels() %>%
+    add_p()
+}
+
+tbl1 <- make_table1(df_km_waitlist_adjusted2)
+# tbl1
+
+tbl1
+
+gt_tbl <- as_gt(tbl1)
+gt::gtsave(gt_tbl, "table1c.html", inline_css = TRUE)
+```
+
